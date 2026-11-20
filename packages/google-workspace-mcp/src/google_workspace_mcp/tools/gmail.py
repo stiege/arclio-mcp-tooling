@@ -7,6 +7,7 @@ from typing import Any
 
 from google_workspace_mcp.app import mcp
 from google_workspace_mcp.services.gmail import GmailService
+from google_workspace_mcp.services.gmail_export import save_message
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,35 @@ async def gmail_get_attachment_content(message_id: str, attachment_id: str, file
         raise ValueError(error_msg)
 
     return result
+
+
+@mcp.tool(
+    name="gmail_save_message",
+    description=(
+        "Saves a Gmail message to disk as the original .eml (headers included) and a rendered PDF "
+        "(header block of From/To/Date/Subject, then the email body), e.g. to file a receipt or order "
+        "confirmation. Writes <basename>.eml and <basename>.pdf into output_dir, which must exist; "
+        "refuses to overwrite existing files."
+    ),
+)
+async def gmail_save_message(message_id: str, output_dir: str, basename: str) -> dict[str, Any]:
+    """
+    Saves a Gmail message as .eml plus PDF.
+
+    Args:
+        message_id: The ID of the email message.
+        output_dir: Existing directory to write into.
+        basename: File name without extension, e.g. "2026-10-30 Trade Systems order TS73665 £64.73".
+
+    Returns:
+        A dictionary with eml_path, pdf_path, subject, from and date.
+    """
+    logger.info(f"Executing gmail_save_message tool - Msg: {message_id}, dir: {output_dir}, basename: {basename}")
+    if not message_id or not message_id.strip():
+        raise ValueError("Message ID cannot be empty")
+
+    gmail_service = GmailService()
+    return save_message(gmail_service.service, message_id=message_id, output_dir=output_dir, basename=basename)
 
 
 @mcp.tool(
