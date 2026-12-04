@@ -421,6 +421,8 @@ class GmailService(BaseGoogleService):
         cc: list[str] | None = None,
         attachments: list[str] | None = None,
         to: str | None = None,
+        from_address: str | None = None,
+        bcc: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """
         Create a reply to an email message and either send it or save as draft.
@@ -432,6 +434,8 @@ class GmailService(BaseGoogleService):
             cc: List of email addresses to CC
             attachments: Optional list of absolute file paths to attach
             to: Recipient(s) of the reply. Defaults to the original sender.
+            from_address: From header (a send-as alias). Defaults to the account's default address.
+            bcc: List of email addresses to BCC
 
         Returns:
             Sent message or draft data if successful
@@ -464,12 +468,17 @@ class GmailService(BaseGoogleService):
 
             # Create MIME message
             mime_message = _build_mime_message(full_reply_body, attachments=attachments)
+            if from_address:
+                mime_message["from"] = from_address
             mime_message["to"] = to_address
             mime_message["subject"] = subject
 
             cc_list = _normalize_recipients(cc)
             if cc_list:
                 mime_message["cc"] = ", ".join(cc_list)
+            bcc_list = _normalize_recipients(bcc)
+            if bcc_list:
+                mime_message["bcc"] = ", ".join(bcc_list)
 
             # Set reply headers
             if "message_id" in original_message:
@@ -506,6 +515,8 @@ class GmailService(BaseGoogleService):
         send: bool = False,
         reply_all: bool = False,
         attachments: list[str] | None = None,
+        cc: list[str] | None = None,
+        bcc: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """
         Reply to an email (wrapper for compatibility).
@@ -516,31 +527,47 @@ class GmailService(BaseGoogleService):
             send: If True, sends the reply immediately. If False, saves as draft.
             reply_all: If True, reply to all recipients
             attachments: Optional list of absolute file paths to attach
+            cc: Extra addresses to CC, added to reply_all's (skipping ourselves, the To and duplicates)
+            bcc: Addresses to BCC
 
         Returns:
             Reply message data if successful
         """
         try:
+            extra_cc = cc  # `cc` is rebuilt below from reply_all; keep the caller's additions
             # Get the original message
             # The body is needed to quote the original in the reply
             original_message = self.get_email_by_id(email_id, parse_body=True)
             if not original_message:
                 return {"error": True, "message": "Original email not found"}
 
-            own_address = self.service.users().getProfile(userId="me").execute()["emailAddress"].lower()
+            # Every send-as alias counts as us, not just the account's primary address.
+            send_as = self.service.users().settings().sendAs().list(userId="me").execute().get("sendAs", [])
+            own = {
+                s["sendAsEmail"].lower(): formataddr((s.get("displayName", ""), s["sendAsEmail"]))
+                for s in send_as
+                if s.get("isPrimary") or s.get("verificationStatus") == "accepted"
+            }
+            if not own:
+                raise ValueError("Gmail returned no send-as addresses for this account")
+
             sender_addrs = [addr for _, addr in getaddresses([original_message.get("from", "")]) if addr]
+            reply_to_addrs = getaddresses([original_message.get("reply_to", "")])
 
             to = None
+            from_address = None
             cc_sources = [original_message.get("to", ""), original_message.get("cc", "")]
-            excluded = {own_address}
-            if any(addr.lower() == own_address for addr in sender_addrs):
+            excluded = set(own)
+            own_sender = next((addr.lower() for addr in sender_addrs if addr.lower() in own), None)
+            if own_sender:
                 # Replying to our own sent message: a plain reply would be
                 # addressed to ourselves. Address it to the original To instead,
-                # as Gmail's web UI does.
+                # as Gmail's web UI does, and send from the same alias.
+                from_address = own[own_sender]
                 to_entries = [
                     formataddr((name, addr))
                     for name, addr in getaddresses([original_message.get("to", "")])
-                    if addr and addr.lower() != own_address
+                    if addr and addr.lower() not in own
                 ]
                 if not to_entries:
                     raise ValueError("Original message was sent by us and has no other To recipients")
@@ -548,14 +575,36 @@ class GmailService(BaseGoogleService):
                 excluded.update(addr.lower() for _, addr in getaddresses([original_message.get("to", "")]))
                 cc_sources = [original_message.get("cc", "")]
             else:
+                # Honour Reply-To (e.g. mail relayed by a forwarder that rewrites From).
+                reply_to_entries = [formataddr((name, addr)) for name, addr in reply_to_addrs if addr]
+                if reply_to_entries:
+                    to = ", ".join(reply_to_entries)
+                    excluded.update(addr.lower() for _, addr in reply_to_addrs if addr)
                 excluded.update(addr.lower() for addr in sender_addrs)
+                # Send from whichever of our aliases the message was addressed to.
+                # getaddresses() returns [('', '')] for the whole list if any entry is empty, so drop empties.
+                addressed = [original_message.get(h) for h in ("to", "cc", "delivered_to") if original_message.get(h)]
+                for _, addr in getaddresses(addressed):
+                    if addr and addr.lower() in own:
+                        from_address = own[addr.lower()]
+                        break
 
             cc = None
             if reply_all:
                 # CC everyone else on the original, minus ourselves, the reply's
                 # To recipients and duplicates.
                 cc = []
-                for name, addr in getaddresses(cc_sources):
+                for name, addr in getaddresses([s for s in cc_sources if s]):
+                    if addr and addr.lower() not in excluded:
+                        cc.append(formataddr((name, addr)))
+                        excluded.add(addr.lower())
+                cc = cc or None
+
+            # Caller-added CCs (e.g. bringing someone new into the thread), on top of reply_all's.
+            # Skips ourselves, the reply's To recipients and duplicates, like reply_all does.
+            if extra_cc:
+                cc = list(cc or [])
+                for name, addr in getaddresses(_normalize_recipients(extra_cc)):
                     if addr and addr.lower() not in excluded:
                         cc.append(formataddr((name, addr)))
                         excluded.add(addr.lower())
@@ -568,6 +617,8 @@ class GmailService(BaseGoogleService):
                 cc=cc,
                 attachments=attachments,
                 to=to,
+                from_address=from_address,
+                bcc=bcc,
             )
 
         except Exception as e:
@@ -707,6 +758,8 @@ class GmailService(BaseGoogleService):
                     metadata["references"] = value
                 elif name == "delivered-to":
                     metadata["delivered_to"] = value
+                elif name == "reply-to":
+                    metadata["reply_to"] = value
 
             # Parse body if requested
             if parse_body:

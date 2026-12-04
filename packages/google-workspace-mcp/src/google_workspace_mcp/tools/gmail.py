@@ -152,7 +152,8 @@ async def gmail_save_message(message_id: str, output_dir: str, basename: str) ->
         "To REPLY to an existing email, pass reply_to_message_id (the ID of the message being answered) "
         "and omit to/subject: the draft is threaded with In-Reply-To/References set, addressed to the "
         "sender (or to the original recipients if the message was our own), and reply_all keeps everyone "
-        "else on CC. Without reply_to_message_id it starts a new conversation and needs to and subject."
+        "else on CC; cc and bcc add people to the reply (e.g. bringing someone new into the thread). "
+        "Without reply_to_message_id it starts a new conversation and needs to and subject."
     ),
 )
 async def create_gmail_draft(
@@ -172,8 +173,8 @@ async def create_gmail_draft(
         body: Body content of the email.
         to: Recipient address. New conversations only; replies derive it from the original.
         subject: Subject line. New conversations only; replies use "Re: <original subject>".
-        cc: Optional list of email addresses to CC (new conversations only).
-        bcc: Optional list of email addresses to BCC (new conversations only).
+        cc: Optional list of email addresses to CC. On a reply, added to reply_all's CCs.
+        bcc: Optional list of email addresses to BCC.
         attachments: Optional list of absolute file paths to attach.
         reply_to_message_id: ID of the message being replied to. Makes the draft a threaded reply.
         reply_all: With reply_to_message_id, CC everyone else on the original.
@@ -186,10 +187,10 @@ async def create_gmail_draft(
         raise ValueError("Body is required")
 
     if reply_to_message_id:
-        if to or subject or cc or bcc:
+        if to or subject:
             raise ValueError(
-                "With reply_to_message_id, omit to/subject/cc/bcc: recipients and subject come from the "
-                "original message (use reply_all=True to keep its CCs)"
+                "With reply_to_message_id, omit to/subject: they come from the original message so the "
+                "reply stays threaded (use reply_all=True to keep its CCs, cc/bcc to add people)"
             )
         result = GmailService().reply_to_email(
             email_id=reply_to_message_id,
@@ -197,6 +198,8 @@ async def create_gmail_draft(
             send=False,
             reply_all=reply_all,
             attachments=attachments,
+            cc=cc,
+            bcc=bcc,
         )
         if not result or (isinstance(result, dict) and result.get("error")):
             error_msg = "Error creating reply draft"
